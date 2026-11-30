@@ -1,9 +1,13 @@
 import os
+import sys
 import cv2
 
-IMAGE_PATH = "test/diwali.jpg"     # path to the original puzzle picture
-PIECES_PER_ROW = 4            # number of columns (pieces across)
-PIECES_PER_COLUMN = 4         # number of rows (pieces down)
+# usage: python preprocessing.py <image_path> [cols rows]   (cols/rows default to 4 4)
+if len(sys.argv) not in (2, 4):
+    sys.exit("usage: python preprocessing.py <image_path> [cols rows]")
+IMAGE_PATH = sys.argv[1]      # path to the original puzzle picture
+PIECES_PER_ROW = int(sys.argv[2]) if len(sys.argv) == 4 else 4      # number of columns (pieces across)
+PIECES_PER_COLUMN = int(sys.argv[3]) if len(sys.argv) == 4 else 4   # number of rows (pieces down)
 OUTPUT_FOLDER = "boxed_images"       # where the box images are saved
 SAVE_BOXES = True             # set False to skip writing files
 
@@ -36,16 +40,20 @@ def main():
 
     boxes = split_into_grid(image, PIECES_PER_ROW, PIECES_PER_COLUMN)
 
+    # make image sub folder so output images dont overwrite each other
+    image_name = os.path.splitext(os.path.basename(IMAGE_PATH))[0]
+    out_dir = os.path.join(OUTPUT_FOLDER, image_name)
+
     if SAVE_BOXES:
-        os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
         for r, c, box in boxes:
-            filename = os.path.join(OUTPUT_FOLDER, f"{r}{c}.jpg")
+            filename = os.path.join(out_dir, f"{r}{c}.jpg")
             cv2.imwrite(filename, box)
 
     print(f"Image size: {image.shape[1]} x {image.shape[0]}")
     print(f"Made {len(boxes)} boxes ({PIECES_PER_COLUMN} rows x {PIECES_PER_ROW} cols)")
     if SAVE_BOXES:
-        print(f"Saved to: {OUTPUT_FOLDER}/")
+        print(f"Saved to: {out_dir}/")
 
     return boxes
 
