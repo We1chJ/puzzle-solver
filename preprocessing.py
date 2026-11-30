@@ -1,9 +1,9 @@
 import os
 import cv2
 
-IMAGE_PATH = "test/original.jpeg"     # path to the original puzzle picture
-PIECES_PER_ROW = 3            # number of columns (pieces across)
-PIECES_PER_COLUMN = 2         # number of rows (pieces down)
+IMAGE_PATH = "test/diwali.jpg"     # path to the original puzzle picture
+PIECES_PER_ROW = 4            # number of columns (pieces across)
+PIECES_PER_COLUMN = 4         # number of rows (pieces down)
 OUTPUT_FOLDER = "boxed_images"       # where the box images are saved
 SAVE_BOXES = True             # set False to skip writing files
 

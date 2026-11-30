@@ -56,6 +56,11 @@ filtered_mask = np.zeros_like(clean_mask)
 cv2.drawContours(filtered_mask, pieces, -1, 255, -1)
 cv2.imshow("Filtered mask", filtered_mask)
 
+
+# wait key destroy all windows
+cv2.waitKey(0)
+cv2.destroyAllWindows()
+
 # distribution of contour areas (log scale: specks are tiny, pieces are huge)
 areas = [cv2.contourArea(c) for c in contours]
 print("kept areas (sorted):", sorted(int(a) for a in areas if a > AREA_THRESHOLD))
@@ -75,8 +80,3 @@ for i, contour in enumerate(pieces):
     # cv2.imshow(f"Piece {i + 1}", piece_crop)
     # save each cropped piece to a file
     cv2.imwrite(f"./test/piece_{i + 1}.png", piece_crop)
-
-
-# wait key destroy all windows
-cv2.waitKey(0)
-cv2.destroyAllWindows()

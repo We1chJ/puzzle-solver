@@ -17,11 +17,31 @@ MIN_SCALE = 0.3
 MAX_SCALE = 1.2
 SCALE_STEP = 0.02
 
-# A piece is accepted as soon as it matches the original at least this well,
-# so the remaining scales don't have to be searched
+# The pieces lie at any angle, so every rotation is tried. To keep this fast,
+# a coarse search over angles and scales runs on half-size copies, and the
+# best few candidates are then refined at full size.
+COARSE_ANGLE_STEP = 5
+COARSE_SCALE_STEP = 0.05
+FINE_ANGLE_STEP = 1
+COARSE_RESOLUTION = 0.5
+REFINE_CANDIDATES = 3
+
+# Below this score a match is reported as doubtful
 ACCEPT_THRESHOLD = 0.8
 
-# Pixels this dark in a cropped piece are background left over from masking
+# All the pieces are in the same photo, so they share one scale. Pieces are
+# searched over the full scale range until SCALE_SAMPLES of them match at
+# least CONFIDENT_SCORE; the median of their scales is then used for every
+# other piece, which is only searched within SHARED_SCALE_TOLERANCE of it.
+# Weak pieces otherwise drift to tiny scales, where a mostly blank patch
+# fits somewhere by chance.
+CONFIDENT_SCORE = 0.7
+SCALE_SAMPLES = 3
+SHARED_SCALE_TOLERANCE = 0.05
+
+# Pixels this dark in a cropped piece are background left over from masking,
+# but only where they connect to the edge of the image: dark print inside the
+# piece is always kept
 BACKGROUND_THRESHOLD = 10
 ## [global_variables]
 
@@ -45,8 +65,8 @@ def main(argv):
 
     placements, solved = Solve(img, piece_paths, rows, cols)
 
-    for path, (row, col) in placements.items():
-        print('{}: row {}, col {}'.format(os.path.basename(path), row, col))
+    for path, (row, col, angle) in placements.items():
+        print('{}: row {}, col {}, rotated {} deg'.format(os.path.basename(path), row, col, angle))
 
     cv.imwrite(SOLVED_PATH, solved)
     print('Solved puzzle saved to', SOLVED_PATH)
@@ -54,7 +74,7 @@ def main(argv):
     ## [imshow]
     img_display = img.copy()
     cell_h, cell_w = img.shape[0] / rows, img.shape[1] / cols
-    for path, (row, col) in placements.items():
+    for path, (row, col, _angle) in placements.items():
         cv.rectangle(img_display, (int(col * cell_w), int(row * cell_h)),
                      (int((col + 1) * cell_w), int((row + 1) * cell_h)), (0, 255, 0), 2)
         cv.putText(img_display, os.path.splitext(os.path.basename(path))[0],
@@ -78,95 +98,171 @@ def Solve(img, piece_paths, rows, cols):
     Find the grid cell of every piece and assemble the solved puzzle.
 
     Returns:
-        placements: {piece path: (row, col)}
+        placements: {piece path: (row, col, rotation in degrees)}
         solved: the pieces pasted where they belong, the same size as img
     """
     cell_h, cell_w = img.shape[0] / rows, img.shape[1] / cols
     solved = np.zeros_like(img)
+    templs = [cv.imread(path, cv.IMREAD_COLOR) for path in piece_paths]
+
+    # Search the full scale range until enough pieces match confidently to
+    # tell the shared scale
+    results = [None] * len(templs)
+    confident_scales = []
+    for i, templ in enumerate(templs):
+        if len(confident_scales) >= SCALE_SAMPLES:
+            break
+        results[i] = MatchingMethod(img, templ, MIN_SCALE, MAX_SCALE)
+        if results[i][0] >= CONFIDENT_SCORE:
+            confident_scales.append(results[i][5])
+
+    if confident_scales:
+        shared = float(np.median(confident_scales))
+        low, high = shared * (1 - SHARED_SCALE_TOLERANCE), shared * (1 + SHARED_SCALE_TOLERANCE)
+        print('Shared scale {:.2f} (from {} confident pieces), searching {:.2f}-{:.2f}'.format(
+            shared, len(confident_scales), low, high))
+        # Every piece not already matched confidently is searched near the shared scale
+        for i, templ in enumerate(templs):
+            if results[i] is None or results[i][0] < CONFIDENT_SCORE:
+                results[i] = MatchingMethod(img, templ, low, high)
+    else:
+        print('Warning: no piece matched confidently, so each keeps its own scale')
 
     matches = []
-    for path in piece_paths:
-        templ = cv.imread(path, cv.IMREAD_COLOR)
-        score, loc, resized, mask = MatchingMethod(img, templ)
+    angles = []
+    for path, (score, loc, placed, footprint, angle, scale) in zip(piece_paths, results):
+        print('{}: score {:.3f}, rotated {} deg, scale {:.2f}'.format(
+            os.path.basename(path), score, angle, scale))
         if score < ACCEPT_THRESHOLD:
-            print('Warning: {} only matched {:.3f}, using its best match'.format(
-                os.path.basename(path), score))
+            print('  Warning: weak match, using its best match anyway')
 
-        matches.append(CellOverlap(mask, loc, rows, cols, cell_h, cell_w))
+        matches.append(CellOverlap(footprint, loc, rows, cols, cell_h, cell_w))
+        angles.append(angle)
 
         # Paste only the piece's own pixels, so neighbouring tabs and holes interlock
-        h, w = mask.shape
+        h, w = footprint.shape
         region = solved[loc[1]:loc[1] + h, loc[0]:loc[0] + w]
-        region[mask > 0] = resized[mask > 0]
+        region[footprint > 0] = placed[footprint > 0]
 
     # Give each cell to one piece, taking the most confident matches first
     cells = AssignCells(matches, rows, cols)
-    placements = {path: cells[i] for i, path in enumerate(piece_paths)}
+    placements = {path: cells[i] + (angles[i],) for i, path in enumerate(piece_paths)}
     return placements, solved
 
 
-def MatchingMethod(img, templ):
+def BackgroundMask(templ):
     """
-    Find where a piece sits in the original image.
+    Mask of the piece: 255 on the piece, 0 on the black background around it.
 
-    The piece is resized over a range of scales, and at each scale it is
-    matched against the original using only its own pixels (the black
-    background around the piece and inside its holes is masked out). The
-    search stops at the first scale that passes ACCEPT_THRESHOLD, then steps
-    up or down a few scales to settle on the best fit, so the piece can be
-    pasted at the right size.
+    Only dark pixels connected to the image border count as background, so
+    dark printed lines inside the piece are kept, however dark they are.
+    """
+    gray = cv.cvtColor(templ, cv.COLOR_BGR2GRAY)
+    dark = (gray <= BACKGROUND_THRESHOLD).astype(np.uint8)
+    _n, labels = cv.connectedComponents(dark, connectivity=4)
+    border = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
+    border = border[border != 0]  # label 0 is the non-dark pixels
+    background = np.isin(labels, border)
+    return np.where(background, 0, 255).astype(np.uint8)
+
+
+def MatchingMethod(img, templ, min_scale, max_scale):
+    """
+    Find where a piece sits in the original image, and how it is rotated.
+
+    Every rotation, and scales from min_scale to max_scale, are tried on
+    half-size copies of the piece and the original. The best few candidates are then refined at full size by
+    stepping the angle and scale while the score improves.
 
     Returns:
-        (score, top-left location, resized piece, piece mask)
+        (score, top-left location, rotated piece, piece mask, angle, scale)
     """
-    best = None
-    best_scale = MIN_SCALE
+    templ_mask = BackgroundMask(templ)
+    small_img = cv.resize(img, None, fx=COARSE_RESOLUTION, fy=COARSE_RESOLUTION,
+                          interpolation=cv.INTER_AREA)
+    coarse = []
+    # A narrow range still gets its ends and middle tried
+    steps = max(int(round((max_scale - min_scale) / COARSE_SCALE_STEP)), 2)
+    for scale in np.linspace(min_scale, max_scale, steps + 1):
+        for angle in range(0, 360, COARSE_ANGLE_STEP):
+            match = MatchAtPose(small_img, templ, templ_mask, scale * COARSE_RESOLUTION, angle)
+            if match is not None:
+                coarse.append((match[0], angle, scale))
 
-    for scale in np.arange(MIN_SCALE, MAX_SCALE + 1e-9, SCALE_STEP):
-        scale = round(float(scale), 2)
-        match = MatchAtScale(img, templ, scale)
-        # The piece has to fit inside the original image
-        if match is None:
-            break
-
-        if best is None or match[0] > best[0]:
-            best, best_scale = match, scale
-        if best[0] >= ACCEPT_THRESHOLD:
-            break
-
-    if best is None:
+    if not coarse:
         raise ValueError('Piece is too large to fit in the original image at any scale')
 
-    # Neighbouring scales usually fit better than the first one accepted
-    for step in (SCALE_STEP, -SCALE_STEP):
-        while True:
-            scale = round(best_scale + step, 2)
-            match = MatchAtScale(img, templ, scale)
-            if match is None or match[0] <= best[0]:
-                break
-            best, best_scale = match, scale
-
+    # Refine the best few, since the coarse winner isn't always the true one
+    coarse.sort(reverse=True)
+    best = None
+    for _score, angle, scale in coarse[:REFINE_CANDIDATES]:
+        match = Refine(img, templ, templ_mask, angle, scale, min_scale, max_scale)
+        if best is None or match[0] > best[0]:
+            best = match
     return best
 
 
-def MatchAtScale(img, templ, scale):
+def Refine(img, templ, templ_mask, angle, scale, min_scale, max_scale):
+    """Step the angle and scale at full size while the score improves."""
+    best = MatchAtPose(img, templ, templ_mask, scale, angle)
+    if best is None:
+        best = (-1.0, (0, 0), None, None)
+    improved = True
+    while improved:
+        improved = False
+        for d_angle, d_scale in ((FINE_ANGLE_STEP, 0), (-FINE_ANGLE_STEP, 0),
+                                 (0, SCALE_STEP), (0, -SCALE_STEP)):
+            new_angle = (angle + d_angle) % 360
+            new_scale = round(scale + d_scale, 2)
+            if not min_scale - 1e-9 <= new_scale <= max_scale + 1e-9:
+                continue
+            match = MatchAtPose(img, templ, templ_mask, new_scale, new_angle)
+            if match is not None and match[0] > best[0]:
+                best, angle, scale = match, new_angle, new_scale
+                improved = True
+                break
+    return best + (angle, scale)
+
+
+def Rotate(image, angle, interpolation=cv.INTER_LINEAR):
+    """Rotate counterclockwise by angle degrees, growing the canvas so nothing is cut off."""
+    h, w = image.shape[:2]
+    M = cv.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
+    cos, sin = abs(M[0, 0]), abs(M[0, 1])
+    new_w, new_h = int(np.ceil(h * sin + w * cos)), int(np.ceil(h * cos + w * sin))
+    M[0, 2] += (new_w - w) / 2
+    M[1, 2] += (new_h - h) / 2
+    return cv.warpAffine(image, M, (new_w, new_h), flags=interpolation,
+                         borderMode=cv.BORDER_CONSTANT, borderValue=0)
+
+
+def MatchAtPose(img, templ, templ_mask, scale, angle):
     """
-    Match a piece against the original at a single scale.
+    Match a piece against the original at a single scale and rotation,
+    comparing only the piece's own pixels (templ_mask from BackgroundMask).
 
     Returns:
-        (score, top-left location, resized piece, piece mask), or None if
-        the resized piece doesn't fit inside the original
+        (score, top-left location, transformed piece, transformed mask), or
+        None if the transformed piece doesn't fit inside the original
     """
+    if scale <= 0:
+        return None
     resized = cv.resize(templ, None, fx=scale, fy=scale, interpolation=cv.INTER_AREA)
-    h, w = resized.shape[:2]
+    rotated = Rotate(resized, angle)
+    h, w = rotated.shape[:2]
     if h > img.shape[0] or w > img.shape[1]:
         return None
 
-    gray = cv.cvtColor(resized, cv.COLOR_BGR2GRAY)
-    mask = (gray > BACKGROUND_THRESHOLD).astype(np.uint8) * 255
+    # The mask turns with the piece, so the black corners added by rotating
+    # are left out as well. Its outermost pixel is dropped because resizing and
+    # rotating blend the piece's edge with the black background there.
+    mask = cv.resize(templ_mask, None, fx=scale, fy=scale, interpolation=cv.INTER_NEAREST)
+    mask = cv.erode(Rotate(mask, angle, cv.INTER_NEAREST), np.ones((3, 3), np.uint8))
+    if not mask.any():
+        return None
 
     ## [match_template]
-    result = cv.matchTemplate(img, resized, cv.TM_CCOEFF_NORMED, None, mask)
+    result = cv.matchTemplate(img, rotated, cv.TM_CCOEFF_NORMED, None, mask)
     result[~np.isfinite(result)] = -1
     ## [match_template]
 
@@ -174,7 +270,7 @@ def MatchAtScale(img, templ, scale):
     _minVal, maxVal, _minLoc, maxLoc = cv.minMaxLoc(result)
     ## [best_match]
 
-    return maxVal, maxLoc, resized, mask
+    return maxVal, maxLoc, rotated, mask
 
 
 def CellOverlap(mask, loc, rows, cols, cell_h, cell_w):
