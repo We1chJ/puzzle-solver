@@ -1,3 +1,4 @@
+import os
 import sys
 import cv2
 import numpy as np
@@ -72,11 +73,14 @@ plt.ylabel("count")
 plt.legend()
 plt.show()
 
-# draw bounding boxes, and crop it out on the masked image
-masked_img = cv2.bitwise_and(img, img, mask=clean_mask)
+# draw bounding boxes, and crop it out of the original image (background kept)
+# make image sub folder so output images dont overwrite each other
+image_name = os.path.splitext(os.path.basename(sys.argv[1]))[0]
+out_dir = os.path.join("detected_pieces", image_name)
+os.makedirs(out_dir, exist_ok=True)
 for i, contour in enumerate(pieces):
     x, y, w, h = cv2.boundingRect(contour)
-    piece_crop = masked_img[y:y + h, x:x + w]
+    piece_crop = img[y:y + h, x:x + w]
     # cv2.imshow(f"Piece {i + 1}", piece_crop)
     # save each cropped piece to a file
-    cv2.imwrite(f"./test/piece_{i + 1}.png", piece_crop)
+    cv2.imwrite(os.path.join(out_dir, f"piece_{i + 1}.png"), piece_crop)
