@@ -2,6 +2,7 @@ from __future__ import print_function
 import glob
 import os
 import sys
+import time
 
 import cv2 as cv
 import numpy as np
@@ -62,6 +63,8 @@ def main(argv):
         print('Can\'t read the original image or find any pieces')
         return -1
     ## [load_image]
+    print('Loaded original {} ({} x {}), {} pieces from {}, grid {} rows x {} cols'.format(
+        argv[0], img.shape[1], img.shape[0], len(piece_paths), argv[1], rows, cols), flush=True)
 
     placements, solved = Solve(img, piece_paths, rows, cols)
 
@@ -70,6 +73,7 @@ def main(argv):
 
     cv.imwrite(SOLVED_PATH, solved)
     print('Solved puzzle saved to', SOLVED_PATH)
+    print('Showing results, press any key in an image window to exit', flush=True)
 
     ## [imshow]
     img_display = img.copy()
@@ -109,12 +113,19 @@ def Solve(img, piece_paths, rows, cols):
     # tell the shared scale
     results = [None] * len(templs)
     confident_scales = []
+    print('Step 1: full scale search ({:.2f}-{:.2f}) until {} pieces score >= {}'.format(
+        MIN_SCALE, MAX_SCALE, SCALE_SAMPLES, CONFIDENT_SCORE), flush=True)
     for i, templ in enumerate(templs):
         if len(confident_scales) >= SCALE_SAMPLES:
             break
+        print('[{}/{}] {}: searching...'.format(i + 1, len(templs), os.path.basename(piece_paths[i])), flush=True)
+        start = time.time()
         results[i] = MatchingMethod(img, templ, MIN_SCALE, MAX_SCALE)
+        print('  done in {:.1f}s: score {:.3f}, angle {}, scale {:.2f}'.format(
+            time.time() - start, results[i][0], results[i][4], results[i][5]), flush=True)
         if results[i][0] >= CONFIDENT_SCORE:
             confident_scales.append(results[i][5])
+            print('  confident ({}/{})'.format(len(confident_scales), SCALE_SAMPLES), flush=True)
 
     if confident_scales:
         shared = float(np.median(confident_scales))
@@ -122,12 +133,18 @@ def Solve(img, piece_paths, rows, cols):
         print('Shared scale {:.2f} (from {} confident pieces), searching {:.2f}-{:.2f}'.format(
             shared, len(confident_scales), low, high))
         # Every piece not already matched confidently is searched near the shared scale
+        print('Step 2: searching the remaining pieces near the shared scale', flush=True)
         for i, templ in enumerate(templs):
             if results[i] is None or results[i][0] < CONFIDENT_SCORE:
+                print('[{}/{}] {}: searching...'.format(i + 1, len(templs), os.path.basename(piece_paths[i])), flush=True)
+                start = time.time()
                 results[i] = MatchingMethod(img, templ, low, high)
+                print('  done in {:.1f}s: score {:.3f}, angle {}, scale {:.2f}'.format(
+                    time.time() - start, results[i][0], results[i][4], results[i][5]), flush=True)
     else:
         print('Warning: no piece matched confidently, so each keeps its own scale')
 
+    print('Step 3: placing pieces into the grid', flush=True)
     matches = []
     angles = []
     for path, (score, loc, placed, footprint, angle, scale) in zip(piece_paths, results):
@@ -194,6 +211,8 @@ def MatchingMethod(img, templ, min_scale, max_scale):
 
     # Refine the best few, since the coarse winner isn't always the true one
     coarse.sort(reverse=True)
+    print('  coarse search tried {} poses, best score {:.3f}; refining top {}'.format(
+        len(coarse), coarse[0][0], REFINE_CANDIDATES), flush=True)
     best = None
     for _score, angle, scale in coarse[:REFINE_CANDIDATES]:
         match = Refine(img, templ, templ_mask, angle, scale, min_scale, max_scale)
