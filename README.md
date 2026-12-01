@@ -41,3 +41,6 @@ template vs. feature macthing
 optimization on template matching and feature matching performance
 
 
+colors vs. not colored
+
+clear background vs. ambiguous simliar color background
