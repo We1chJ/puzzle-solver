@@ -47,7 +47,7 @@ BACKGROUND_THRESHOLD = 10
 ## [global_variables]
 
 
-def main(argv):
+def main(argv, show=True):
 
     if len(argv) < 2:
         print('Not enough parameters')
@@ -73,6 +73,8 @@ def main(argv):
 
     cv.imwrite(SOLVED_PATH, solved)
     print('Solved puzzle saved to', SOLVED_PATH)
+    if not show:
+        return 0
     print('Showing results, press any key in an image window to exit', flush=True)
 
     ## [imshow]

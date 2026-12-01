@@ -112,19 +112,18 @@ def find_piece_masks(img, generator):
     return full
 
 
-def main():
-    if len(sys.argv) != 2:
-        sys.exit("usage: python edge_detection_sam.py <image_path>")
-    img = cv2.imread(sys.argv[1])
+def detect_pieces(image_path, show=True):
+    """Find the pieces in a photo and save them; returns the folder they were saved to."""
+    img = cv2.imread(image_path)
     if img is None:
-        sys.exit(f"could not read image: {sys.argv[1]}")
+        sys.exit(f"could not read image: {image_path}")
 
     generator = load_generator()
     pieces = find_piece_masks(img, generator)
     print("pieces found:", len(pieces))
 
     # make image sub folder so output images dont overwrite each other
-    image_name = os.path.splitext(os.path.basename(sys.argv[1]))[0]
+    image_name = os.path.splitext(os.path.basename(image_path))[0]
     out_dir = os.path.join(OUTPUT_FOLDER, image_name)
     os.makedirs(out_dir, exist_ok=True)
 
@@ -142,11 +141,19 @@ def main():
                     img.shape[1] / 1000, (0, 255, 255), max(2, img.shape[1] // 500))
     print("saved to:", out_dir)
 
-    # shrink the preview so a phone photo fits on screen
-    scale = min(1.0, 1000 / max(img.shape[:2]))
-    cv2.imshow("SAM pieces", cv2.resize(outlined, None, fx=scale, fy=scale))
-    cv2.waitKey(0)
-    cv2.destroyAllWindows()
+    if show:
+        # shrink the preview so a phone photo fits on screen
+        scale = min(1.0, 1000 / max(img.shape[:2]))
+        cv2.imshow("SAM pieces", cv2.resize(outlined, None, fx=scale, fy=scale))
+        cv2.waitKey(0)
+        cv2.destroyAllWindows()
+    return out_dir
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit("usage: python edge_detection_sam.py <image_path>")
+    detect_pieces(sys.argv[1])
 
 
 if __name__ == "__main__":
