@@ -5,7 +5,7 @@ import urllib.request
 
 import cv2
 import numpy as np
-from segment_anything import SamAutomaticMaskGenerator, sam_model_registry
+from segment_anything import SamAutomaticMaskGenerator, SamPredictor, sam_model_registry
 
 # Finds the pieces with Meta's Segment Anything model (SAM) instead of colour
 # thresholds, so nothing needs tuning per photo. SAM outlines every object it
@@ -45,6 +45,20 @@ NESTED_FRACTION = 0.8
 SPECK_RATIO = 0.25
 MIN_SIZE_RATIO = 0.5
 
+# The automatic pass sometimes splits a piece where its colours change sharply
+# (e.g. a striped tab on a white piece) and only the bigger part survives. So
+# each piece is asked about again with a box around it, BOX_MARGIN larger than
+# its outline on every side, which usually returns the whole piece. The new
+# mask is only used if it still covers MIN_KEEP of the old one (refining may
+# add to a piece, never cut it) and is at most MAX_GROW times its size (so it
+# can't swallow a neighbour or the background). Measured on the coloured
+# photo: a margin of 0.15 only got part of a split-off striped tab back, 0.30
+# got all of it (the piece grew 1.5x); absorbing a whole neighbour would
+# roughly double a mask, hence the 1.8 cap
+BOX_MARGIN = 0.30
+MIN_KEEP = 0.9
+MAX_GROW = 1.8
+
 OUTPUT_FOLDER = "detected_pieces_sam"
 
 
@@ -67,6 +81,29 @@ def fill_outline(mask):
     if contours:
         cv2.drawContours(filled, [max(contours, key=cv2.contourArea)], -1, 1, -1)
     return filled.astype(bool)
+
+
+def refine_pieces(small, pieces, generator):
+    """Ask SAM again for each piece, with a box around it, to recover parts the automatic pass split off."""
+    predictor = SamPredictor(generator.predictor.model)
+    predictor.set_image(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+    refined, grown, rejected = [], 0, 0
+    for m in pieces:
+        x, y, w, h = cv2.boundingRect(m.astype(np.uint8))
+        dx, dy = BOX_MARGIN * w, BOX_MARGIN * h
+        box = np.array([max(0, x - dx), max(0, y - dy),
+                        min(small.shape[1] - 1, x + w + dx), min(small.shape[0] - 1, y + h + dy)])
+        masks, _, _ = predictor.predict(box=box, multimask_output=False)
+        r = fill_outline(masks[0])
+        if np.logical_and(r, m).sum() >= MIN_KEEP * m.sum() and r.sum() <= MAX_GROW * m.sum():
+            grown += r.sum() > 1.05 * m.sum()
+            refined.append(r)
+        else:
+            rejected += 1
+            refined.append(m)
+    print("  refined: {} pieces grew by over 5%, {} refinements rejected (kept the original)".format(
+        grown, rejected), flush=True)
+    return refined
 
 
 def find_piece_masks(img, generator):
@@ -106,6 +143,8 @@ def find_piece_masks(img, generator):
     pieces = [k for k in candidates if k.sum() >= MIN_SIZE_RATIO * median]
     print("  dropped {} touching the edge, {} inside another mask, {} too small".format(
         touching, nested, len(kept) - len(pieces)), flush=True)
+
+    pieces = refine_pieces(small, pieces, generator)
 
     # Back to full size, ordered top to bottom so the numbering is stable
     full = [cv2.resize(p.astype(np.uint8) * 255, (w, h), interpolation=cv2.INTER_LINEAR) > 127 for p in pieces]
