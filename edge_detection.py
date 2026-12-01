@@ -73,14 +73,18 @@ def detect_pieces(image_path, show=True):
         plt.legend()
         plt.show()
 
-    # draw bounding boxes, and crop it out of the original image (background kept)
+    # draw bounding boxes, crop it out of the original image and black out
+    # everything that isn't this piece (background and any neighbouring piece)
     # make image sub folder so output images dont overwrite each other
     image_name = os.path.splitext(os.path.basename(image_path))[0]
     out_dir = os.path.join("detected_pieces", image_name)
     os.makedirs(out_dir, exist_ok=True)
     for i, contour in enumerate(pieces):
         x, y, w, h = cv2.boundingRect(contour)
-        piece_crop = img[y:y + h, x:x + w]
+        mask = np.zeros(img.shape[:2], np.uint8)
+        cv2.drawContours(mask, [contour], -1, 255, -1)
+        piece_crop = img[y:y + h, x:x + w].copy()
+        piece_crop[mask[y:y + h, x:x + w] == 0] = 0
         # cv2.imshow(f"Piece {i + 1}", piece_crop)
         # save each cropped piece to a file
         cv2.imwrite(os.path.join(out_dir, f"piece_{i + 1}.png"), piece_crop)

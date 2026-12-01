@@ -13,8 +13,9 @@ from segment_anything import SamAutomaticMaskGenerator, sam_model_registry
 # the masks are then filtered down to the pieces using only relative rules.
 #
 # usage: python edge_detection_sam.py <image_path>
-# saves detected_pieces_sam/<image name>/piece_N.png (crop of the original
-# photo, background kept) and mask_N.png (255 on the piece, 0 elsewhere)
+# saves detected_pieces_sam/<image name>/piece_N.png: a crop of the original
+# photo with everything outside the piece set to black, which the matchers
+# treat as background
 
 MODEL_TYPE = "vit_b"   # smallest SAM; "vit_l" / "vit_h" are larger, slower and a bit more accurate
 CHECKPOINT = os.path.join("models", "sam_vit_b_01ec64.pth")
@@ -131,9 +132,10 @@ def detect_pieces(image_path, show=True):
     for i, mask in enumerate(pieces):
         mask = mask.astype(np.uint8) * 255
         x, y, w, h = cv2.boundingRect(mask)
-        # crop from the original photo (background kept), plus the matching mask
-        cv2.imwrite(os.path.join(out_dir, f"piece_{i + 1}.png"), img[y:y + h, x:x + w])
-        cv2.imwrite(os.path.join(out_dir, f"mask_{i + 1}.png"), mask[y:y + h, x:x + w])
+        # crop from the original photo and black out everything that isn't the piece
+        crop = img[y:y + h, x:x + w].copy()
+        crop[mask[y:y + h, x:x + w] == 0] = 0
+        cv2.imwrite(os.path.join(out_dir, f"piece_{i + 1}.png"), crop)
 
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         cv2.drawContours(outlined, contours, -1, (0, 0, 255), max(2, img.shape[1] // 500))
