@@ -17,38 +17,28 @@ SOLVED_PATH = "solved.png"
 # Each piece is searched for in every box of the original image sliced up by the cols x rows
 # Its score for a box is the best match there, and each box then goes to one piece, highest scores first
 
-# The pieces are photographed at a different scale than the original image, so
-# each piece is resized over this range of factors before template matching.
+# resizing range for the piece image to search for because template matching is sensitive to scale
 MIN_SCALE = 0.3
 MAX_SCALE = 1.2
 SCALE_STEP = 0.02
 
-# The pieces lie at any angle, so every rotation is tried. To keep this fast,
-# a coarse search over angles and scales runs on half-size copies, and the
-# best few candidates are then refined at full size.
-COARSE_ANGLE_STEP = 5
+# template matching requires angle and scale to be similar to be accurate, but trying all combination per piece per box is too slow
+# optimization with two step process
+# 1) coarse searching with small steps first 2) refine find the best one among the top candidates
+COARSE_ANGLE_STEP = 5 
 COARSE_SCALE_STEP = 0.05
 FINE_ANGLE_STEP = 1
-COARSE_RESOLUTION = 0.5
+COARSE_RESOLUTION = 0.5 # shrink the piece and box down for faster pass
 REFINE_CANDIDATES = 3
 
-# Below this score a match is reported as doubtful
-ACCEPT_THRESHOLD = 0.8
+# since all pieces are taken in the same photo, they share the same scale (this is not the same scale on the original image)
+# scores and samples used to find that standard scale in the photo for these pieces to be searched for
+CONFIDENT_SCORE = 0.7 # confidence score for matching
+SCALE_SAMPLES = 3 # number of pieces that need to match confidently to determine the shared scale
+SHARED_SCALE_TOLERANCE = 0.05 #  all other pieces need to be within this tolerance
 
-# All the pieces are in the same photo, so they share one scale. Pieces are
-# searched over the full scale range until SCALE_SAMPLES of them match at
-# least CONFIDENT_SCORE; the median of their scales is then used for every
-# other piece, which is only searched within SHARED_SCALE_TOLERANCE of it.
-# Weak pieces otherwise drift to tiny scales, where a mostly blank patch
-# fits somewhere by chance.
-CONFIDENT_SCORE = 0.7
-SCALE_SAMPLES = 3
-SHARED_SCALE_TOLERANCE = 0.05
-
-# Pixels this dark in a cropped piece are background left over from masking,
-# but only where they connect to the edge of the image: dark print inside the
-# piece is always kept
-BACKGROUND_THRESHOLD = 10
+# dark background threshold as 0 to be ignored during matching
+BACKGROUND_THRESHOLD = 0
 ## [global_variables]
 
 
@@ -69,11 +59,13 @@ def main(argv, show=True, solved_path=SOLVED_PATH):
         print('Can\'t read the original image, find all {} boxes in {} or find any pieces'.format(
             rows * cols, argv[1]))
         return -1
+    
     ## [load_image]
     print('Loaded original {} ({} x {}), {} boxes from {}, {} pieces from {}, grid {} rows x {} cols'.format(
         argv[0], img.shape[1], img.shape[0], len(boxes), argv[1], len(piece_paths), argv[2], rows, cols),
         flush=True)
 
+    # matching
     placements, solved = Solve(img, boxes, piece_paths, rows, cols)
 
     for path, (row, col, angle) in placements.items():
@@ -85,7 +77,7 @@ def main(argv, show=True, solved_path=SOLVED_PATH):
         return 0
     print('Showing results, press any key in an image window to exit', flush=True)
 
-    ## [imshow]
+    # draw answer keys on top of the orignal image for display
     img_display = img.copy()
     cell_h, cell_w = img.shape[0] / rows, img.shape[1] / cols
     for path, (row, col, _angle) in placements.items():
@@ -99,12 +91,9 @@ def main(argv, show=True, solved_path=SOLVED_PATH):
     cv.namedWindow(solved_window, cv.WINDOW_AUTOSIZE)
     cv.imshow(image_window, img_display)
     cv.imshow(solved_window, solved)
-    ## [imshow]
 
-    ## [wait_key]
     cv.waitKey(0)
     return 0
-    ## [wait_key]
 
 
 def Solve(img, boxes, piece_paths, rows, cols):
@@ -128,6 +117,8 @@ def Solve(img, boxes, piece_paths, rows, cols):
     confident_scales = []
     print('Step 1: full scale search ({:.2f}-{:.2f}) until {} pieces score >= {}'.format(
         MIN_SCALE, MAX_SCALE, SCALE_SAMPLES, CONFIDENT_SCORE), flush=True)
+
+    # find confidence matches to determine roughly the scale factor for the pieces in the photo, so the rest can be searched in a narrow range
     for i, templ in enumerate(templs):
         if len(confident_scales) >= SCALE_SAMPLES:
             break
@@ -138,6 +129,7 @@ def Solve(img, boxes, piece_paths, rows, cols):
             print('  confident ({}/{})'.format(len(confident_scales), SCALE_SAMPLES), flush=True)
 
     if confident_scales:
+        # get the shared scale
         shared = float(np.median(confident_scales))
         low, high = shared * (1 - SHARED_SCALE_TOLERANCE), shared * (1 + SHARED_SCALE_TOLERANCE)
         print('Shared scale {:.2f} (from {} confident pieces), searching {:.2f}-{:.2f}'.format(
@@ -161,6 +153,7 @@ def Solve(img, boxes, piece_paths, rows, cols):
         scores.append(score)
     cells = AssignCells(scores, rows, cols)
 
+    # Paste the pieces into the solved image, and return the placements
     placements = {}
     for i, cell in cells.items():
         name = os.path.basename(piece_paths[i])
@@ -170,8 +163,6 @@ def Solve(img, boxes, piece_paths, rows, cols):
         score, loc, placed, footprint, angle, scale = results[i][cell]
         print('{}: row {}, col {}, score {:.3f}, rotated {} deg, scale {:.2f}'.format(
             name, cell[0], cell[1], score, angle, scale))
-        if score < ACCEPT_THRESHOLD:
-            print('  Warning: weak match, using its best match anyway')
 
         # Paste only the piece's own pixels, so neighbouring tabs and holes
         # interlock; loc is inside the box, so the box's corner is added
@@ -245,6 +236,7 @@ def MatchingMethod(img, templ, min_scale, max_scale):
     coarse = []
     # A narrow range still gets its ends and middle tried
     steps = max(int(round((max_scale - min_scale) / COARSE_SCALE_STEP)), 2)
+    # try every scale and every angle
     for scale in np.linspace(min_scale, max_scale, steps + 1):
         for angle in range(0, 360, COARSE_ANGLE_STEP):
             match = MatchAtPose(small_img, templ, templ_mask, scale * COARSE_RESOLUTION, angle)
@@ -254,7 +246,7 @@ def MatchingMethod(img, templ, min_scale, max_scale):
     if not coarse:
         raise ValueError('Piece is too large to fit in the original image at any scale')
 
-    # Refine the best few, since the coarse winner isn't always the true one
+    # Refine the best few for the final best answer and positions with small angle and scale adjustments
     coarse.sort(reverse=True)
     print('  coarse search tried {} poses, best score {:.3f}; refining top {}'.format(
         len(coarse), coarse[0][0], REFINE_CANDIDATES), flush=True)
@@ -272,6 +264,7 @@ def Refine(img, templ, templ_mask, angle, scale, min_scale, max_scale):
     if best is None:
         best = (-1.0, (0, 0), None, None)
     improved = True
+    # keep improving until it stops improving the score
     while improved:
         improved = False
         for d_angle, d_scale in ((FINE_ANGLE_STEP, 0), (-FINE_ANGLE_STEP, 0),
@@ -325,14 +318,12 @@ def MatchAtPose(img, templ, templ_mask, scale, angle):
     if not mask.any():
         return None
 
-    ## [match_template]
+    # template matching
     result = cv.matchTemplate(img, rotated, cv.TM_CCOEFF_NORMED, None, mask)
     result[~np.isfinite(result)] = -1
-    ## [match_template]
 
-    ## [best_match]
+    # Find the best match
     _minVal, maxVal, _minLoc, maxLoc = cv.minMaxLoc(result)
-    ## [best_match]
 
     return maxVal, maxLoc, rotated, mask
 
