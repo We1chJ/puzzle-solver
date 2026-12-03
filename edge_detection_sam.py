@@ -8,10 +8,8 @@ import numpy as np
 from segment_anything import SamAutomaticMaskGenerator, SamPredictor, sam_model_registry
 
 # Finds the pieces with Meta's Segment Anything model (SAM) instead of colour
-# thresholds, so nothing needs tuning per photo. SAM outlines every object it
-# sees (pieces, but also the drawings on them and patches of background), so
-# the masks are then filtered down to the pieces using only relative rules.
-#
+# thresholds, so nothing needs tuning per photo. 
+
 # usage: python edge_detection_sam.py <image_path>
 # saves detected_pieces_sam/<image name>/piece_N.png: a crop of the original
 # photo with everything outside the piece set to black, which the matchers
@@ -22,45 +20,25 @@ CHECKPOINT = os.path.join("models", "sam_vit_b_01ec64.pth")
 CHECKPOINT_URL = "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_b_01ec64.pth"
 DEVICE = "cpu"
 
-# SAM works at 1024 px internally anyway, so the photo is shrunk to this before
-# segmenting; the masks are scaled back up to crop from the full-size photo
+# SAM works at 1024 px internally so photo is shrunk via scaling
 SAM_MAX_SIDE = 1024
 
-# SAM throws away masks it isn't confident in. Its defaults (0.88 / 0.95) also
-# throw away whole pieces that are busy with colour or drawing, leaving only
-# fragments of them, so they are lowered; the extra masks this lets through are
-# removed by the filters below
+# threshold on confidence scores for filtering out masks
 PRED_IOU_THRESH = 0.7
 STABILITY_SCORE_THRESH = 0.85
 
-# A mask counts as inside another (e.g. a drawing on a piece) if this much of
-# it is covered by a larger mask that was already kept
+# if more than 80% of the small mask sits inside a kept mask, it's treated as nested and discarded
 NESTED_FRACTION = 0.8
 
-# Pieces are all roughly the same size. Tiny specks (smaller than SPECK_RATIO of
-# the largest mask) are dropped first, so they don't drag the median down; then
-# pieces make up most of what's left, and anything smaller than MIN_SIZE_RATIO
-# of the median is a shadow or fragment (pieces measured 0.70-1.10x the
-# median, extras 0.31-0.41x)
+# any masks smaller than 25% of the largest mask are discarded
 SPECK_RATIO = 0.25
-MIN_SIZE_RATIO = 0.5
 
-# The automatic pass sometimes splits a piece where its colours change sharply
-# (e.g. a striped tab on a white piece) and only the bigger part survives. So
-# each piece is asked about again with a box around it, BOX_MARGIN larger than
-# its outline on every side, which usually returns the whole piece. The new
-# mask is only used if it still covers MIN_KEEP of the old one (refining may
-# add to a piece, never cut it) and is at most MAX_GROW times its size (so it
-# can't swallow a neighbour or the background). Measured on the coloured
-# photo: a margin of 0.15 only got part of a split-off striped tab back, 0.30
-# got all of it (the piece grew 1.5x); absorbing a whole neighbour would
-# roughly double a mask, hence the 1.8 cap
-BOX_MARGIN = 0.30
-MIN_KEEP = 0.9
-MAX_GROW = 1.8
+# For the second pass of SAM to ensure the piece itself is segmented
+BOX_MARGIN = 0.30 # draws a bounding box this percent larger than the current one to run second SAM
+MIN_KEEP = 0.9 # makes sure the new mask contains the old one to replace it
+MAX_GROW = 1.8 # makes sure the new mask isn't too much larger, so not confused with nearby pieces
 
 OUTPUT_FOLDER = "detected_pieces_sam"
-
 
 def load_generator():
     """Load SAM, downloading the model file the first time."""
@@ -75,7 +53,7 @@ def load_generator():
 
 
 def fill_outline(mask):
-    """Keep the largest blob of a mask and fill it in, so lines drawn on the piece don't leave holes."""
+    """Keep the largest blob of a mask and fill in any enclosed holes."""
     contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     filled = np.zeros(mask.shape, np.uint8)
     if contours:
@@ -85,16 +63,22 @@ def fill_outline(mask):
 
 def refine_pieces(small, pieces, generator):
     """Ask SAM again for each piece, with a box around it, to recover parts the automatic pass split off."""
-    predictor = SamPredictor(generator.predictor.model)
+    predictor = SamPredictor(generator.predictor.model) # re use the model
     predictor.set_image(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
     refined, grown, rejected = [], 0, 0
     for m in pieces:
-        x, y, w, h = cv2.boundingRect(m.astype(np.uint8))
-        dx, dy = BOX_MARGIN * w, BOX_MARGIN * h
+        x, y, w, h = cv2.boundingRect(m.astype(np.uint8)) # find the tightest bounding box first
+
+        dx, dy = BOX_MARGIN * w, BOX_MARGIN * h # expand the box
+
         box = np.array([max(0, x - dx), max(0, y - dy),
                         min(small.shape[1] - 1, x + w + dx), min(small.shape[0] - 1, y + h + dy)])
+
+        # try to find the one object in this image
         masks, _, _ = predictor.predict(box=box, multimask_output=False)
-        r = fill_outline(masks[0])
+        r = fill_outline(masks[0]) # only one mask returned
+
+        # check if the new mask size is valid
         if np.logical_and(r, m).sum() >= MIN_KEEP * m.sum() and r.sum() <= MAX_GROW * m.sum():
             grown += r.sum() > 1.05 * m.sum()
             refined.append(r)
@@ -112,18 +96,20 @@ def find_piece_masks(img, generator):
 
     Returns a list of boolean masks the size of img, one per piece.
     """
+    # shrinking the photo to match the SAM input size
     h, w = img.shape[:2]
     shrink = min(1.0, SAM_MAX_SIDE / max(h, w))
     small = cv2.resize(img, (int(w * shrink), int(h * shrink)), interpolation=cv2.INTER_AREA)
 
     print("running SAM on {} x {}...".format(small.shape[1], small.shape[0]), flush=True)
     start = time.time()
-    results = generator.generate(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+    results = generator.generate(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)) # find segmentations
     print("  SAM found {} masks in {:.1f}s".format(len(results), time.time() - start), flush=True)
 
     # Largest first, so a piece is kept before the drawings inside it
     results.sort(key=lambda r: r["area"], reverse=True)
     kept, touching, nested = [], 0, 0
+    # filtering out pieces
     for r in results:
         m = r["segmentation"]
         # Pieces are fully in view, so anything touching the photo's edge is background
@@ -132,15 +118,14 @@ def find_piece_masks(img, generator):
             continue
         m = fill_outline(m)
         area = m.sum()
+        # if this mask is mostly inside another existing mask, discard it
         if area == 0 or any(np.logical_and(m, k).sum() > NESTED_FRACTION * area for k in kept):
             nested += 1
             continue
         kept.append(m)
 
     largest = max((k.sum() for k in kept), default=0)
-    candidates = [k for k in kept if k.sum() >= SPECK_RATIO * largest]
-    median = np.median([k.sum() for k in candidates]) if candidates else 0
-    pieces = [k for k in candidates if k.sum() >= MIN_SIZE_RATIO * median]
+    pieces = [k for k in kept if k.sum() >= SPECK_RATIO * largest]
     print("  dropped {} touching the edge, {} inside another mask, {} too small".format(
         touching, nested, len(kept) - len(pieces)), flush=True)
 

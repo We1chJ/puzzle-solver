@@ -6,6 +6,8 @@ import time
 import cv2 as cv
 import numpy as np
 
+import preprocessing
+
 ## [global_variables]
 image_window = "Source Image"
 solved_window = "Solved Puzzle (features)"
@@ -15,6 +17,9 @@ SOLVED_PATH = "solved_features.png"
 # (corners, blobs, line ends) in the piece and the original and pairs up the
 # ones that look alike. One rotation + scale + shift is then fitted to the
 # pairs that agree (RANSAC), which gives the piece's pose in a single step.
+# Each piece is matched against every box of the original (saved by
+# preprocessing.py); its score for a box is how many pairs agree on one pose
+# there, and each box then goes to one piece, highest scores first.
 
 # Lowe's ratio test: keep a pair only if its best match is clearly better
 # than the second best (lower = stricter)
@@ -31,29 +36,40 @@ RANSAC_THRESHOLD = 5.0
 # but only where they connect to the edge of the image: dark print inside the
 # piece is always kept
 BACKGROUND_THRESHOLD = 10
+
+# Inside a small box, RANSAC can "fit" a pose that shrinks the whole piece to a
+# dot: when many piece features pair with the same few box features, they all
+# land within RANSAC_THRESHOLD of it and count as agreeing. A real fit makes the
+# piece about cell-sized (a bit more, with its tabs), so a pose is only kept if
+# the placed piece's longer side is between these multiples of a cell's
+MIN_SIZE_TO_CELL = 0.7
+MAX_SIZE_TO_CELL = 2.0
 ## [global_variables]
 
 
 def main(argv, show=True):
 
-    if len(argv) < 2:
-        print('Not enough parameters')
-        print('Usage:\nfeature_matching.py <original_image> <pieces_dir> [<rows> <cols>]')
+    if len(argv) != 5:
+        print('Wrong number of parameters')
+        print('Usage:\nfeature_matching.py <original_image> <boxes_dir> <pieces_dir> <rows> <cols>')
         return -1
 
     ## [load_image]
     img = cv.imread(argv[0], cv.IMREAD_COLOR)
-    piece_paths = sorted(glob.glob(os.path.join(argv[1], "piece_*.png")))
-    rows, cols = (int(argv[2]), int(argv[3])) if len(argv) > 3 else (2, 3)
+    rows, cols = int(argv[3]), int(argv[4])
+    boxes = preprocessing.load_boxes(argv[1], cols, rows)
+    piece_paths = sorted(glob.glob(os.path.join(argv[2], "piece_*.png")))
 
-    if img is None or not piece_paths:
-        print('Can\'t read the original image or find any pieces')
+    if img is None or boxes is None or not piece_paths:
+        print('Can\'t read the original image, find all {} boxes in {} or find any pieces'.format(
+            rows * cols, argv[1]))
         return -1
     ## [load_image]
-    print('Loaded original {} ({} x {}), {} pieces from {}, grid {} rows x {} cols'.format(
-        argv[0], img.shape[1], img.shape[0], len(piece_paths), argv[1], rows, cols), flush=True)
+    print('Loaded original {} ({} x {}), {} boxes from {}, {} pieces from {}, grid {} rows x {} cols'.format(
+        argv[0], img.shape[1], img.shape[0], len(boxes), argv[1], len(piece_paths), argv[2], rows, cols),
+        flush=True)
 
-    placements, solved = Solve(img, piece_paths, rows, cols)
+    placements, solved = Solve(img, boxes, piece_paths, rows, cols)
 
     for path, (row, col, angle) in placements.items():
         print('{}: row {}, col {}, rotated {} deg'.format(os.path.basename(path), row, col, angle))
@@ -86,95 +102,112 @@ def main(argv, show=True):
     ## [wait_key]
 
 
-def Solve(img, piece_paths, rows, cols):
+def Solve(img, boxes, piece_paths, rows, cols):
     """
-    Find the grid cell of every piece and assemble the solved puzzle.
+    Score every piece against every box, give each box to one piece and
+    assemble the solved puzzle.
 
     Returns:
         placements: {piece path: (row, col, rotation in degrees)}, for the
-            pieces that matched; pieces with too few features are left out
+            pieces that got a box they match in; the others are left out
         solved: the pieces pasted where they belong, the same size as img
     """
     height, width = img.shape[:2]
-    cell_h, cell_w = height / rows, width / cols
+    bounds = preprocessing.box_bounds(width, height, cols, rows)
+    cell_size = max(width // cols, height // rows)
     solved = np.zeros_like(img)
 
     sift = cv.SIFT_create()
     matcher = cv.BFMatcher(cv.NORM_L2)
 
-    # The original's features are found once and reused for every piece
-    print('Finding features in the original...', flush=True)
-    img_kp, img_desc = sift.detectAndCompute(cv.cvtColor(img, cv.COLOR_BGR2GRAY), None)
-    print('  {} features'.format(len(img_kp)), flush=True)
+    # Each box's features are found once and reused for every piece
+    print('Finding features in {} boxes...'.format(len(boxes)), flush=True)
+    box_features = [sift.detectAndCompute(cv.cvtColor(b, cv.COLOR_BGR2GRAY), None) for b in boxes]
 
-    overlaps, angles, found_paths = [], [], []
+    templs, masks, scores, poses = [], [], [], []
     for i, path in enumerate(piece_paths):
-        name = os.path.basename(path)
-        print('[{}/{}] {}: matching...'.format(i + 1, len(piece_paths), name), flush=True)
+        print('[{}/{}] {}: matching against every box...'.format(
+            i + 1, len(piece_paths), os.path.basename(path)), flush=True)
         start = time.time()
-
         templ = cv.imread(path, cv.IMREAD_COLOR)
         templ_mask = BackgroundMask(templ)
-        M, n_features, n_good, n_inliers = MatchPiece(sift, matcher, img_kp, img_desc, templ, templ_mask)
-        print('  {} features, {} good pairs, {} agree on one pose ({:.1f}s)'.format(
-            n_features, n_good, n_inliers, time.time() - start), flush=True)
+        kp, desc = sift.detectAndCompute(cv.cvtColor(templ, cv.COLOR_BGR2GRAY), templ_mask)
+
+        # score[r, c] = pairs that agree on one pose in box (r, c), 0 if too few
+        score = np.zeros((rows, cols))
+        pose = {}
+        for (box_kp, box_desc), (r, c, x1, y1, _x2, _y2) in zip(box_features, bounds):
+            M, n_inliers = MatchPiece(matcher, kp, desc, box_kp, box_desc)
+            if M is None:
+                continue
+            placed_size = max(templ.shape[:2]) * float(np.hypot(M[0, 0], M[1, 0]))
+            if MIN_SIZE_TO_CELL <= placed_size / cell_size <= MAX_SIZE_TO_CELL:
+                M[:, 2] += (x1, y1)  # box coordinates -> original coordinates
+                score[r, c] = n_inliers
+                pose[(r, c)] = M
+        if score.max() > 0:
+            best_r, best_c = np.unravel_index(score.argmax(), score.shape)
+            print('  best box row {}, col {}: {} pairs agree ({:.1f}s)'.format(
+                best_r, best_c, int(score.max()), time.time() - start), flush=True)
+        else:
+            print('  no box has {} or more pairs agreeing ({:.1f}s)'.format(
+                MIN_INLIERS, time.time() - start), flush=True)
+
+        templs.append(templ)
+        masks.append(templ_mask)
+        scores.append(score)
+        poses.append(pose)
+
+    # Give each box to one piece, taking the highest scores first
+    print('Placing {} pieces into the grid'.format(len(piece_paths)), flush=True)
+    cells = AssignCells(scores, rows, cols)
+
+    placements = {}
+    for i, cell in cells.items():
+        M = poses[i].get(cell)
         if M is None:
-            print('  Warning: fewer than {} pairs agree, piece skipped'.format(MIN_INLIERS), flush=True)
+            print('  Warning: {} got row {}, col {} but too few pairs agree there, piece skipped'.format(
+                os.path.basename(piece_paths[i]), cell[0], cell[1]), flush=True)
             continue
-
-        # M maps piece pixels onto the original: [[s*cos, -s*sin, tx], [s*sin, s*cos, ty]]
-        # (image y points down, so the angle is turned into counterclockwise degrees)
-        scale = float(np.hypot(M[0, 0], M[1, 0]))
-        angle = int(round(np.degrees(np.arctan2(-M[1, 0], M[0, 0])))) % 360
-        h, w = templ.shape[:2]
-        cx, cy = M @ np.array([w / 2, h / 2, 1.0])
-        print('  rotated {} deg, scale {:.2f}, centre at ({:.0f}, {:.0f})'.format(angle, scale, cx, cy), flush=True)
-
         # Move the piece and its mask into the original's frame, and paste only
         # the piece's own pixels, so neighbouring tabs and holes interlock
-        footprint = cv.warpAffine(templ_mask, M, (width, height), flags=cv.INTER_NEAREST)
-        placed = cv.warpAffine(templ, M, (width, height))
+        footprint = cv.warpAffine(masks[i], M, (width, height), flags=cv.INTER_NEAREST)
+        placed = cv.warpAffine(templs[i], M, (width, height))
         solved[footprint > 0] = placed[footprint > 0]
-
-        overlaps.append(CellOverlap(footprint, rows, cols, cell_h, cell_w))
-        angles.append(angle)
-        found_paths.append(path)
-
-    # Give each cell to one piece, taking the most confident matches first
-    print('Placing {} matched pieces into the grid'.format(len(found_paths)), flush=True)
-    cells = AssignCells(overlaps, rows, cols)
-    placements = {found_paths[i]: cell + (angles[i],) for i, cell in cells.items()}
+        # M maps piece pixels onto the original: [[s*cos, -s*sin, tx], [s*sin, s*cos, ty]]
+        # (image y points down, so the angle is turned into counterclockwise degrees)
+        angle = int(round(np.degrees(np.arctan2(-M[1, 0], M[0, 0])))) % 360
+        placements[piece_paths[i]] = cell + (angle,)
     return placements, solved
 
 
-def MatchPiece(sift, matcher, img_kp, img_desc, templ, templ_mask):
+def MatchPiece(matcher, kp, desc, box_kp, box_desc):
     """
-    Find the rotation + scale + shift that maps the piece onto the original.
+    Find the rotation + scale + shift that maps the piece onto one box.
 
     Returns:
-        (M, number of piece features, number of good pairs, number of pairs
-        that agree on M); M is a 2x3 matrix, or None if too few pairs agree
+        (M, number of pairs that agree on M); M is a 2x3 matrix in the box's
+        coordinates, or None if too few pairs agree
     """
-    kp, desc = sift.detectAndCompute(cv.cvtColor(templ, cv.COLOR_BGR2GRAY), templ_mask)
-    if desc is None or len(kp) < 2:
-        return None, len(kp), 0, 0
+    if desc is None or box_desc is None or len(kp) < 2 or len(box_kp) < 2:
+        return None, 0
 
-    # For each piece feature, its two closest features in the original
-    pairs = matcher.knnMatch(desc, img_desc, k=2)
+    # For each piece feature, its two closest features in the box
+    pairs = matcher.knnMatch(desc, box_desc, k=2)
     good = [p[0] for p in pairs if len(p) == 2 and p[0].distance < RATIO_TEST * p[1].distance]
     if len(good) < MIN_INLIERS:
-        return None, len(kp), len(good), 0
+        return None, 0
 
     src = np.float32([kp[m.queryIdx].pt for m in good])
-    dst = np.float32([img_kp[m.trainIdx].pt for m in good])
+    dst = np.float32([box_kp[m.trainIdx].pt for m in good])
     # "Partial" affine = rotation, uniform scale and shift only (no skew),
     # which is all a flat piece lying on a table can do
     M, inliers = cv.estimateAffinePartial2D(src, dst, method=cv.RANSAC,
                                             ransacReprojThreshold=RANSAC_THRESHOLD)
     n_inliers = 0 if inliers is None else int(inliers.sum())
     if M is None or n_inliers < MIN_INLIERS:
-        return None, len(kp), len(good), n_inliers
-    return M, len(kp), len(good), n_inliers
+        return None, n_inliers
+    return M, n_inliers
 
 
 def BackgroundMask(templ):
@@ -193,35 +226,21 @@ def BackgroundMask(templ):
     return np.where(background, 0, 255).astype(np.uint8)
 
 
-def CellOverlap(footprint, rows, cols, cell_h, cell_w):
+def AssignCells(cell_scores, rows, cols):
     """
-    How much of the placed piece (a mask the size of the original) falls in
-    each grid cell. The tabs of a piece stick out into its neighbours, so the
-    cell with the most overlap is the one the piece's body sits in.
-    """
-    overlap = np.zeros((rows, cols))
-    for r in range(rows):
-        for c in range(cols):
-            cell = footprint[int(r * cell_h):int((r + 1) * cell_h), int(c * cell_w):int((c + 1) * cell_w)]
-            overlap[r, c] = np.count_nonzero(cell) / cell.size
-    return overlap
-
-
-def AssignCells(cell_overlaps, rows, cols):
-    """
-    Greedily give each cell to the piece that overlaps it most, so that no two
-    pieces end up in the same place.
+    Greedily give each cell to the piece that scores highest in it, so that no
+    two pieces end up in the same place.
     """
     candidates = []
-    for i, overlap in enumerate(cell_overlaps):
+    for i, score in enumerate(cell_scores):
         for r in range(rows):
             for c in range(cols):
-                candidates.append((overlap[r, c], i, (r, c)))
+                candidates.append((score[r, c], i, (r, c)))
     candidates.sort(reverse=True)
 
     placements = {}
     taken = set()
-    for _overlap, i, cell in candidates:
+    for _score, i, cell in candidates:
         if i in placements or cell in taken:
             continue
         placements[i] = cell

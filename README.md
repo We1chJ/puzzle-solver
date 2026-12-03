@@ -22,13 +22,14 @@ or
 `python edge_detection_sam.py <image_path>`
 
 
-`python preprocessing.py`
+Cut the original into boxes (both matchers need these; note preprocessing takes cols before rows):
+`python preprocessing.py <original_image> <cols> <rows>`
 
 To run template matching:
-`python template_matching.py <original_image> <pieces_dir> [<rows> <cols>]`
+`python template_matching.py <original_image> boxed_images/<original_name> <pieces_dir> <rows> <cols>`
 
 To run feature matching:
-`python feature_matching.py <original_image> <pieces_dir> [<rows> <cols>]`
+`python feature_matching.py <original_image> boxed_images/<original_name> <pieces_dir> <rows> <cols>`
 
 # Writeup
 

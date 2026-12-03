@@ -1,8 +1,11 @@
 import argparse
 
+import preprocessing
+
 # Runs the whole puzzle solver in one go:
 #   1. find and crop the pieces in the photo of the scrambled pieces
-#   2. match each piece against the picture of the finished puzzle
+#   2. cut the picture of the finished puzzle into a grid of boxes
+#   3. match each piece against every box
 # Each step is still its own script and can be run on its own (see README).
 #
 # usage: python run_pipeline.py <pieces_photo> <original_image> <rows> <cols>
@@ -31,12 +34,16 @@ def main():
         import edge_detection as detector
     pieces_dir = detector.detect_pieces(args.pieces_photo, show=args.show)
 
-    print("=== Step 2: matching pieces ({})".format(args.matcher), flush=True)
+    print("=== Step 2: cutting the original into boxes", flush=True)
+    boxes_dir = preprocessing.make_boxes(args.original_image, args.cols, args.rows)
+
+    print("=== Step 3: matching pieces ({})".format(args.matcher), flush=True)
     if args.matcher == "feature":
         import feature_matching as matcher
     else:
         import template_matching as matcher
-    return matcher.main([args.original_image, pieces_dir, str(args.rows), str(args.cols)], show=args.show)
+    return matcher.main([args.original_image, boxes_dir, pieces_dir, str(args.rows), str(args.cols)],
+                        show=args.show)
 
 
 if __name__ == "__main__":

@@ -7,10 +7,17 @@ import time
 import cv2 as cv
 import numpy as np
 
+import preprocessing
+
 ## [global_variables]
 image_window = "Source Image"
 solved_window = "Solved Puzzle"
 SOLVED_PATH = "solved.png"
+
+# Each piece is searched for in every box of the original (saved by
+# preprocessing.py, with a margin so a whole piece fits inside its own box).
+# Its score for a box is the best match there, and each box then goes to one
+# piece, highest scores first.
 
 # The pieces are photographed at a different scale than the original image, so
 # each piece is resized over this range of factors before template matching.
@@ -49,24 +56,27 @@ BACKGROUND_THRESHOLD = 10
 
 def main(argv, show=True):
 
-    if len(argv) < 2:
-        print('Not enough parameters')
-        print('Usage:\ntesting_matching.py <original_image> <pieces_dir> [<rows> <cols>]')
+    if len(argv) != 5:
+        print('Wrong number of parameters')
+        print('Usage:\ntemplate_matching.py <original_image> <boxes_dir> <pieces_dir> <rows> <cols>')
         return -1
 
     ## [load_image]
     img = cv.imread(argv[0], cv.IMREAD_COLOR)
-    piece_paths = sorted(glob.glob(os.path.join(argv[1], "piece_*.png")))
-    rows, cols = (int(argv[2]), int(argv[3])) if len(argv) > 3 else (2, 3)
+    rows, cols = int(argv[3]), int(argv[4])
+    boxes = preprocessing.load_boxes(argv[1], cols, rows)
+    piece_paths = sorted(glob.glob(os.path.join(argv[2], "piece_*.png")))
 
-    if img is None or not piece_paths:
-        print('Can\'t read the original image or find any pieces')
+    if img is None or boxes is None or not piece_paths:
+        print('Can\'t read the original image, find all {} boxes in {} or find any pieces'.format(
+            rows * cols, argv[1]))
         return -1
     ## [load_image]
-    print('Loaded original {} ({} x {}), {} pieces from {}, grid {} rows x {} cols'.format(
-        argv[0], img.shape[1], img.shape[0], len(piece_paths), argv[1], rows, cols), flush=True)
+    print('Loaded original {} ({} x {}), {} boxes from {}, {} pieces from {}, grid {} rows x {} cols'.format(
+        argv[0], img.shape[1], img.shape[0], len(boxes), argv[1], len(piece_paths), argv[2], rows, cols),
+        flush=True)
 
-    placements, solved = Solve(img, piece_paths, rows, cols)
+    placements, solved = Solve(img, boxes, piece_paths, rows, cols)
 
     for path, (row, col, angle) in placements.items():
         print('{}: row {}, col {}, rotated {} deg'.format(os.path.basename(path), row, col, angle))
@@ -99,20 +109,23 @@ def main(argv, show=True):
     ## [wait_key]
 
 
-def Solve(img, piece_paths, rows, cols):
+def Solve(img, boxes, piece_paths, rows, cols):
     """
-    Find the grid cell of every piece and assemble the solved puzzle.
+    Score every piece against every box, give each box to one piece and
+    assemble the solved puzzle.
 
     Returns:
-        placements: {piece path: (row, col, rotation in degrees)}
+        placements: {piece path: (row, col, rotation in degrees)}, for the
+            pieces that got a box they fit in
         solved: the pieces pasted where they belong, the same size as img
     """
-    cell_h, cell_w = img.shape[0] / rows, img.shape[1] / cols
+    height, width = img.shape[:2]
+    bounds = preprocessing.box_bounds(width, height, cols, rows)
     solved = np.zeros_like(img)
     templs = [cv.imread(path, cv.IMREAD_COLOR) for path in piece_paths]
 
     # Search the full scale range until enough pieces match confidently to
-    # tell the shared scale
+    # tell the shared scale. results[i] = {(row, col): match in that box}
     results = [None] * len(templs)
     confident_scales = []
     print('Step 1: full scale search ({:.2f}-{:.2f}) until {} pieces score >= {}'.format(
@@ -120,13 +133,10 @@ def Solve(img, piece_paths, rows, cols):
     for i, templ in enumerate(templs):
         if len(confident_scales) >= SCALE_SAMPLES:
             break
-        print('[{}/{}] {}: searching...'.format(i + 1, len(templs), os.path.basename(piece_paths[i])), flush=True)
-        start = time.time()
-        results[i] = MatchingMethod(img, templ, MIN_SCALE, MAX_SCALE)
-        print('  done in {:.1f}s: score {:.3f}, angle {}, scale {:.2f}'.format(
-            time.time() - start, results[i][0], results[i][4], results[i][5]), flush=True)
-        if results[i][0] >= CONFIDENT_SCORE:
-            confident_scales.append(results[i][5])
+        results[i] = SearchBoxes(boxes, templ, MIN_SCALE, MAX_SCALE, cols, i, piece_paths)
+        best = max(results[i].values(), key=lambda m: m[0], default=None)
+        if best is not None and best[0] >= CONFIDENT_SCORE:
+            confident_scales.append(best[5])
             print('  confident ({}/{})'.format(len(confident_scales), SCALE_SAMPLES), flush=True)
 
     if confident_scales:
@@ -137,36 +147,71 @@ def Solve(img, piece_paths, rows, cols):
         # Every piece not already matched confidently is searched near the shared scale
         print('Step 2: searching the remaining pieces near the shared scale', flush=True)
         for i, templ in enumerate(templs):
-            if results[i] is None or results[i][0] < CONFIDENT_SCORE:
-                print('[{}/{}] {}: searching...'.format(i + 1, len(templs), os.path.basename(piece_paths[i])), flush=True)
-                start = time.time()
-                results[i] = MatchingMethod(img, templ, low, high)
-                print('  done in {:.1f}s: score {:.3f}, angle {}, scale {:.2f}'.format(
-                    time.time() - start, results[i][0], results[i][4], results[i][5]), flush=True)
+            best = max(results[i].values(), key=lambda m: m[0], default=None) if results[i] is not None else None
+            if best is None or best[0] < CONFIDENT_SCORE:
+                results[i] = SearchBoxes(boxes, templ, low, high, cols, i, piece_paths)
     else:
         print('Warning: no piece matched confidently, so each keeps its own scale')
 
+    # Give each box to one piece, taking the highest scores first
     print('Step 3: placing pieces into the grid', flush=True)
-    matches = []
-    angles = []
-    for path, (score, loc, placed, footprint, angle, scale) in zip(piece_paths, results):
-        print('{}: score {:.3f}, rotated {} deg, scale {:.2f}'.format(
-            os.path.basename(path), score, angle, scale))
+    scores = []
+    for matches in results:
+        score = np.full((rows, cols), -1.0)
+        for (r, c), match in matches.items():
+            score[r, c] = match[0]
+        scores.append(score)
+    cells = AssignCells(scores, rows, cols)
+
+    placements = {}
+    for i, cell in cells.items():
+        name = os.path.basename(piece_paths[i])
+        if cell not in results[i]:
+            print('{}: got row {}, col {} but doesn\'t fit in that box, piece skipped'.format(name, cell[0], cell[1]))
+            continue
+        score, loc, placed, footprint, angle, scale = results[i][cell]
+        print('{}: row {}, col {}, score {:.3f}, rotated {} deg, scale {:.2f}'.format(
+            name, cell[0], cell[1], score, angle, scale))
         if score < ACCEPT_THRESHOLD:
             print('  Warning: weak match, using its best match anyway')
 
-        matches.append(CellOverlap(footprint, loc, rows, cols, cell_h, cell_w))
-        angles.append(angle)
-
-        # Paste only the piece's own pixels, so neighbouring tabs and holes interlock
+        # Paste only the piece's own pixels, so neighbouring tabs and holes
+        # interlock; loc is inside the box, so the box's corner is added
+        _r, _c, x1, y1, _x2, _y2 = bounds[cell[0] * cols + cell[1]]
+        x, y = x1 + loc[0], y1 + loc[1]
         h, w = footprint.shape
-        region = solved[loc[1]:loc[1] + h, loc[0]:loc[0] + w]
+        region = solved[y:y + h, x:x + w]
         region[footprint > 0] = placed[footprint > 0]
-
-    # Give each cell to one piece, taking the most confident matches first
-    cells = AssignCells(matches, rows, cols)
-    placements = {path: cells[i] + (angles[i],) for i, path in enumerate(piece_paths)}
+        placements[piece_paths[i]] = cell + (angle,)
     return placements, solved
+
+
+def SearchBoxes(boxes, templ, min_scale, max_scale, cols, i, piece_paths):
+    """
+    Run MatchingMethod for one piece in every box.
+
+    Returns:
+        {(row, col): (score, top-left location in the box, rotated piece,
+        piece mask, angle, scale)} for the boxes the piece fits in
+    """
+    print('[{}/{}] {}: searching every box...'.format(
+        i + 1, len(piece_paths), os.path.basename(piece_paths[i])), flush=True)
+    start = time.time()
+    matches = {}
+    for b, box in enumerate(boxes):
+        try:
+            match = MatchingMethod(box, templ, min_scale, max_scale)
+        except ValueError:
+            continue  # the piece is larger than this box at every scale tried
+        if match[2] is not None:
+            matches[divmod(b, cols)] = match
+    if matches:
+        cell, best = max(matches.items(), key=lambda item: item[1][0])
+        print('  done in {:.1f}s: best box row {}, col {}, score {:.3f}, angle {}, scale {:.2f}'.format(
+            time.time() - start, cell[0], cell[1], best[0], best[4], best[5]), flush=True)
+    else:
+        print('  done in {:.1f}s: the piece fits in no box'.format(time.time() - start), flush=True)
+    return matches
 
 
 def BackgroundMask(templ):
@@ -294,40 +339,21 @@ def MatchAtPose(img, templ, templ_mask, scale, angle):
     return maxVal, maxLoc, rotated, mask
 
 
-def CellOverlap(mask, loc, rows, cols, cell_h, cell_w):
+def AssignCells(cell_scores, rows, cols):
     """
-    How much of the matched piece falls in each grid cell. The tabs of a piece
-    stick out into its neighbours, so the cell with the most overlap is the one
-    the piece's body sits in.
-    """
-    full_mask = np.zeros((int(round(rows * cell_h)), int(round(cols * cell_w))), np.uint8)
-    h, w = mask.shape
-    x, y = loc
-    full_mask[y:y + h, x:x + w] = mask
-
-    overlap = np.zeros((rows, cols))
-    for r in range(rows):
-        for c in range(cols):
-            cell = full_mask[int(r * cell_h):int((r + 1) * cell_h), int(c * cell_w):int((c + 1) * cell_w)]
-            overlap[r, c] = np.count_nonzero(cell) / cell.size
-    return overlap
-
-
-def AssignCells(cell_overlaps, rows, cols):
-    """
-    Greedily give each cell to the piece that overlaps it most, so that no two
-    pieces end up in the same place.
+    Greedily give each cell to the piece that scores highest in it, so that no
+    two pieces end up in the same place.
     """
     candidates = []
-    for i, overlap in enumerate(cell_overlaps):
+    for i, score in enumerate(cell_scores):
         for r in range(rows):
             for c in range(cols):
-                candidates.append((overlap[r, c], i, (r, c)))
+                candidates.append((score[r, c], i, (r, c)))
     candidates.sort(reverse=True)
 
     placements = {}
     taken = set()
-    for _overlap, i, cell in candidates:
+    for _score, i, cell in candidates:
         if i in placements or cell in taken:
             continue
         placements[i] = cell
