@@ -13,7 +13,7 @@ image_window = "Source Image"
 solved_window = "Solved Puzzle (features)"
 SOLVED_PATH = "solved_features.png"
 
-# Instead of trying every scale and angle, SIFT finds distinctive points
+# Compared to template matching which tries all angles and scales, feature matching uses SIFT to find distinctive points
 # (corners, blobs, line ends) in the piece and the original and pairs up the
 # ones that look alike. One rotation + scale + shift is then fitted to the
 # pairs that agree (RANSAC), which gives the piece's pose in a single step.
@@ -122,29 +122,40 @@ def Solve(img, boxes, piece_paths, rows, cols):
 
     # Each box's features are found once and reused for every piece
     print('Finding features in {} boxes...'.format(len(boxes)), flush=True)
+    # sift call
     box_features = [sift.detectAndCompute(cv.cvtColor(b, cv.COLOR_BGR2GRAY), None) for b in boxes]
 
     templs, masks, scores, poses = [], [], [], []
+
+    # try every piece
     for i, path in enumerate(piece_paths):
         print('[{}/{}] {}: matching against every box...'.format(
             i + 1, len(piece_paths), os.path.basename(path)), flush=True)
         start = time.time()
         templ = cv.imread(path, cv.IMREAD_COLOR)
         templ_mask = BackgroundMask(templ)
+
+
         kp, desc = sift.detectAndCompute(cv.cvtColor(templ, cv.COLOR_BGR2GRAY), templ_mask)
 
         # score[r, c] = pairs that agree on one pose in box (r, c), 0 if too few
         score = np.zeros((rows, cols))
         pose = {}
+
+        # match with every box from original image
         for (box_kp, box_desc), (r, c, x1, y1, _x2, _y2) in zip(box_features, bounds):
             M, n_inliers = MatchPiece(matcher, kp, desc, box_kp, box_desc)
             if M is None:
                 continue
             placed_size = max(templ.shape[:2]) * float(np.hypot(M[0, 0], M[1, 0]))
+
+            # throw away if the size is too small or too big
             if MIN_SIZE_TO_CELL <= placed_size / cell_size <= MAX_SIZE_TO_CELL:
                 M[:, 2] += (x1, y1)  # box coordinates -> original coordinates
                 score[r, c] = n_inliers
                 pose[(r, c)] = M
+
+                
         if score.max() > 0:
             best_r, best_c = np.unravel_index(score.argmax(), score.shape)
             print('  best box row {}, col {}: {} pairs agree ({:.1f}s)'.format(
@@ -169,13 +180,11 @@ def Solve(img, boxes, piece_paths, rows, cols):
             print('  Warning: {} got row {}, col {} but too few pairs agree there, piece skipped'.format(
                 os.path.basename(piece_paths[i]), cell[0], cell[1]), flush=True)
             continue
-        # Move the piece and its mask into the original's frame, and paste only
-        # the piece's own pixels, so neighbouring tabs and holes interlock
+        # Move the piece and its mask into the original's frame, paste the masket piece
         footprint = cv.warpAffine(masks[i], M, (width, height), flags=cv.INTER_NEAREST)
         placed = cv.warpAffine(templs[i], M, (width, height))
         solved[footprint > 0] = placed[footprint > 0]
-        # M maps piece pixels onto the original: [[s*cos, -s*sin, tx], [s*sin, s*cos, ty]]
-        # (image y points down, so the angle is turned into counterclockwise degrees)
+
         angle = int(round(np.degrees(np.arctan2(-M[1, 0], M[0, 0])))) % 360
         placements[piece_paths[i]] = cell + (angle,)
     return placements, solved
@@ -194,7 +203,9 @@ def MatchPiece(matcher, kp, desc, box_kp, box_desc):
 
     # For each piece feature, its two closest features in the box
     pairs = matcher.knnMatch(desc, box_desc, k=2)
+    # find all good feature matchings with enough confidence
     good = [p[0] for p in pairs if len(p) == 2 and p[0].distance < RATIO_TEST * p[1].distance]
+    # only proceed if there are enough matching features
     if len(good) < MIN_INLIERS:
         return None, 0
 
@@ -202,9 +213,14 @@ def MatchPiece(matcher, kp, desc, box_kp, box_desc):
     dst = np.float32([box_kp[m.trainIdx].pt for m in good])
     # "Partial" affine = rotation, uniform scale and shift only (no skew),
     # which is all a flat piece lying on a table can do
+
+    # finds the offset movement for the two piece to match 
+    # uses RANSAC to find the overall single movement transformation
     M, inliers = cv.estimateAffinePartial2D(src, dst, method=cv.RANSAC,
                                             ransacReprojThreshold=RANSAC_THRESHOLD)
     n_inliers = 0 if inliers is None else int(inliers.sum())
+
+    # only accept if enough pairs agree on the transformation M
     if M is None or n_inliers < MIN_INLIERS:
         return None, n_inliers
     return M, n_inliers
