@@ -13,6 +13,8 @@ Tested with Python 3.13.
 To run the whole pipeline (SAM + feature matching by default):
 `python run_pipeline.py <pieces_photo> <original_image> <rows> <cols> [--detector sam|threshold] [--matcher feature|template] [--show]`
 
+Each run saves its solved image as `solved/<pieces_photo>-<original_image>-<detector>-<matcher>-<rows>x<cols>.png`.
+
 Or run each step on its own:
 
 `python edge_detection.py <image_path>`

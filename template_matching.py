@@ -14,10 +14,8 @@ image_window = "Source Image"
 solved_window = "Solved Puzzle"
 SOLVED_PATH = "solved.png"
 
-# Each piece is searched for in every box of the original (saved by
-# preprocessing.py, with a margin so a whole piece fits inside its own box).
-# Its score for a box is the best match there, and each box then goes to one
-# piece, highest scores first.
+# Each piece is searched for in every box of the original image sliced up by the cols x rows
+# Its score for a box is the best match there, and each box then goes to one piece, highest scores first
 
 # The pieces are photographed at a different scale than the original image, so
 # each piece is resized over this range of factors before template matching.
@@ -54,7 +52,7 @@ BACKGROUND_THRESHOLD = 10
 ## [global_variables]
 
 
-def main(argv, show=True):
+def main(argv, show=True, solved_path=SOLVED_PATH):
 
     if len(argv) != 5:
         print('Wrong number of parameters')
@@ -81,8 +79,8 @@ def main(argv, show=True):
     for path, (row, col, angle) in placements.items():
         print('{}: row {}, col {}, rotated {} deg'.format(os.path.basename(path), row, col, angle))
 
-    cv.imwrite(SOLVED_PATH, solved)
-    print('Solved puzzle saved to', SOLVED_PATH)
+    cv.imwrite(solved_path, solved)
+    print('Solved puzzle saved to', solved_path)
     if not show:
         return 0
     print('Showing results, press any key in an image window to exit', flush=True)

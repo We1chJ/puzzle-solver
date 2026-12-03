@@ -1,6 +1,12 @@
 import argparse
+import os
 
 import preprocessing
+
+# Each run's solved image is saved here, named after its inputs and methods
+# (e.g. blackbg-white_original-sam-feature-4x4.png), so different runs don't
+# overwrite each other
+SOLVED_FOLDER = "solved"
 
 # Runs the whole puzzle solver in one go:
 #   1. find and crop the pieces in the photo of the scrambled pieces
@@ -42,8 +48,12 @@ def main():
         import feature_matching as matcher
     else:
         import template_matching as matcher
+    name = lambda path: os.path.splitext(os.path.basename(path))[0]
+    os.makedirs(SOLVED_FOLDER, exist_ok=True)
+    solved_path = os.path.join(SOLVED_FOLDER, "{}-{}-{}-{}-{}x{}.png".format(
+        name(args.pieces_photo), name(args.original_image), args.detector, args.matcher, args.rows, args.cols))
     return matcher.main([args.original_image, boxes_dir, pieces_dir, str(args.rows), str(args.cols)],
-                        show=args.show)
+                        show=args.show, solved_path=solved_path)
 
 
 if __name__ == "__main__":

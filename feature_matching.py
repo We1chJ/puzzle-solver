@@ -47,7 +47,7 @@ MAX_SIZE_TO_CELL = 2.0
 ## [global_variables]
 
 
-def main(argv, show=True):
+def main(argv, show=True, solved_path=SOLVED_PATH):
 
     if len(argv) != 5:
         print('Wrong number of parameters')
@@ -74,8 +74,8 @@ def main(argv, show=True):
     for path, (row, col, angle) in placements.items():
         print('{}: row {}, col {}, rotated {} deg'.format(os.path.basename(path), row, col, angle))
 
-    cv.imwrite(SOLVED_PATH, solved)
-    print('Solved puzzle saved to', SOLVED_PATH)
+    cv.imwrite(solved_path, solved)
+    print('Solved puzzle saved to', solved_path)
     if not show:
         return 0
     print('Showing results, press any key in an image window to exit', flush=True)
