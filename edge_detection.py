@@ -2,7 +2,6 @@ import os
 import sys
 import cv2
 import numpy as np
-import matplotlib.pyplot as plt
 
 
 def detect_pieces(image_path, show=True):
@@ -17,7 +16,7 @@ def detect_pieces(image_path, show=True):
     # we assume that all pieces will be within the view of the photo and not partially covered by the border, thus clear to use the corner patch
     # show how big the box is that is used to calculate the background color
     # cv2.rectangle(img, (0, 0), (100, 100), (0, 255, 0), 2)
-    # cv2.imshow("Original Image", img)
+    cv2.imshow("Original Image", img)
 
     # print("background colour (BGR):", bg_color)
 
@@ -62,20 +61,7 @@ def detect_pieces(image_path, show=True):
         cv2.waitKey(0)
         cv2.destroyAllWindows()
 
-        # distribution of contour areas (log scale: specks are tiny, pieces are huge)
-        areas = [cv2.contourArea(c) for c in contours]
-        print("kept areas (sorted):", sorted(int(a) for a in areas if a > AREA_THRESHOLD))
-        plt.hist(areas, bins=np.logspace(0, np.log10(max(areas) + 1), 50))
-        plt.xscale("log")
-        plt.axvline(AREA_THRESHOLD, color="red", label="AREA_THRESHOLD")
-        plt.xlabel("contour area (pixels)")
-        plt.ylabel("count")
-        plt.legend()
-        plt.show()
-
-    # draw bounding boxes, crop it out of the original image and black out
-    # everything that isn't this piece (background and any neighbouring piece)
-    # make image sub folder so output images dont overwrite each other
+    # produce masked image with clear background
     image_name = os.path.splitext(os.path.basename(image_path))[0]
     out_dir = os.path.join("detected_pieces", image_name)
     os.makedirs(out_dir, exist_ok=True)
